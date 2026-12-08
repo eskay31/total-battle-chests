@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+chests.sqlite3*
+chest-summary.csv
+chest-summary.xlsx
+screen-config.json
+tessdata/
