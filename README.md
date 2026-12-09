@@ -106,8 +106,9 @@ and the number awaiting review. Counts persist in `chests.sqlite3` next to the
 script. The player totals are also saved automatically to `chest-summary.csv`
 in the same folder after each click, assignment, or discard. The CSV has
 `Player` and `Chests` columns and excludes unresolved and discarded clicks.
-An Excel workbook, `chest-summary.xlsx`, is updated at the same time. It has
-one sheet per day with recorded chests, named for the date the period starts:
+The configured Google spreadsheet is updated at the same time. It has one
+tab per day with recorded chests,
+named for the date the period starts:
 each period runs from 12:00 p.m. local time up to, but not including, 12:00
 p.m. the next day. The elapsed time is calculated as 20 hours minus the
 displayed countdown, then subtracted from the click time to select the period.
@@ -119,29 +120,49 @@ records with saved timers are recalculated once when the database is opened;
 manually selected days are preserved. If the timer is missing, invalid, above 20
 hours, shown in a format other than hours and minutes or `HH:MM:SS`, or has
 low OCR confidence, the record goes to review and is excluded from both the
-CSV and workbook until corrected. This includes earlier records with a stored
+CSV and spreadsheet until corrected. This includes earlier records with a stored
 timer failure. Older records with no timer reading or failure continue to use
-their click times. When there are no recorded chests, the workbook has a
-`No records` sheet. Unresolved and discarded clicks are excluded.
-The workbook's `Members` sheet (one name per column A cell; an optional header
-such as `Members` is ignored) is the roster. It is left untouched when the
-workbook is rebuilt. Each day sheet lists every member, including those with
+their click times. Unresolved and discarded clicks are excluded.
+The spreadsheet's `Members` tab (one name per column A cell; an optional header
+such as `Members` is ignored) is the roster and is never modified. Each day
+tab lists every member, including those with
 0 chests, followed by any non-members who opened chests. OCR names are matched
 to the roster case-insensitively: an exact match is accepted even with
 mediocre OCR confidence (at least 40), and a close, unambiguous match (for
 example `A1ice` for `Alice`) is accepted when OCR is otherwise confident.
 Otherwise the closest member is only offered as the suggestion for review.
-Names not on the roster are still recorded as read. Edits to the sheet are
-picked up when saved in Excel. If the workbook exists but cannot be read, it is
-not overwritten and the update is retried.
-Running `report` or starting `watch` also rebuilds both files from the
-database, which remains the source of truth. Close the CSV and workbook in
-Excel if they prevent updates. If either file cannot be written, the program
-warns you and continues recording in the database. While watching, it retries
+Names not on the roster are still recorded as read. Roster changes are picked
+up at the next successful sync. If the roster cannot be read or is empty, the
+spreadsheet is not updated; the last successfully read roster remains in memory.
+Each sync replaces values in columns A and B of date-named tabs, including
+existing date tabs, with counts from the database. Other columns and non-date
+tabs are left alone. Do not enter manual data in those report columns.
+
+Set `google_sheet_url` and `google_credentials_file` in `config.json`. The URL
+must point to a native Google Sheet, using its Google Sheets or Drive sharing
+URL; the key path may be absolute or relative to the
+program directory. Copy `config.example.json` to `config.json` if needed.
+Restart the GUI after editing it. The Google service account needs Editor access
+and the Sheets API enabled. Keep the key file private and out of Git; put only
+its path in `config.json`, not its contents. `config.json` is ignored by Git.
+Install updated requirements with
+`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`.
+Google Drive is disabled by default; enable **Use Google Drive** in the GUI to
+sync to Google. When disabled, the program uses `chest-summary.xlsx` instead.
+In local mode, both the roster and daily reports come from that workbook, and
+the program makes no Google requests. The workbook's `Members` tab is
+preserved. The switch is saved across restarts and also applies to command-line
+operations. When switching back on, the spreadsheet is rebuilt from the local
+database, including records collected while Google was off. The switch is stored
+separately in `chest-settings.json`; screen calibration remains in
+`screen-config.json`.
+Running `report` or starting `watch` also rebuilds the CSV and Google reports
+from the database, which remains the source of truth. If either update fails,
+the program warns you and continues recording locally. While watching, it retries
 failed updates after each click and every five seconds when idle; it reports
-when the file is updated. If the watcher is stopped, close the file and run
-`report` or restart the watcher to rebuild it. Install updated requirements
-after upgrading.
+when the update succeeds. If the watcher is stopped, run `report` or restart it
+to retry. Google sync requires an internet connection and can delay processing
+while a request is in progress. `chest-summary.xlsx` is updated only in local mode.
 `history` displays record IDs and OCR suggestions, including excluded
 clicks. `review` lists records with an unresolved name or timer. `image`
 exports the captured name crop without overwriting an existing file; add

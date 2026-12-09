@@ -17,20 +17,24 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from functools import partial
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "screen-config.json"
+GOOGLE_CONFIG = ROOT / "config.json"
+SETTINGS = ROOT / "chest-settings.json"
 DATABASE = ROOT / "chests.sqlite3"
 SUMMARY_CSV = ROOT / "chest-summary.csv"
 SUMMARY_XLSX = ROOT / "chest-summary.xlsx"
 MAX_FRAME_AGE = 1.0
 SETTLE_SECONDS = 0.4
+FRAME_LAG_SECONDS = 0.3
 MIN_CONFIDENCE = 65
 SUMMARY_RETRY_SECONDS = 5
 TIMER_DURATION_SECONDS = 20 * 3600
@@ -39,6 +43,70 @@ MEMBER_EXACT_MIN_CONFIDENCE = 40
 MEMBER_CLOSE_RATIO = 0.8
 MEMBER_CLOSE_MARGIN = 0.1
 MEMBERS_CACHE = {"key": None, "names": []}
+
+
+def load_google_config():
+    with GOOGLE_CONFIG.open(encoding="utf-8") as file:
+        config = json.load(file)
+    if not isinstance(config, dict):
+        raise ValueError(f"Invalid Google configuration in {GOOGLE_CONFIG}")
+    url = config.get("google_sheet_url")
+    key_path = config.get("google_credentials_file")
+    if not isinstance(url, str) or not isinstance(key_path, str) or not key_path.strip():
+        raise ValueError(f"Set google_sheet_url and google_credentials_file in {GOOGLE_CONFIG}")
+    parsed = urlsplit(url)
+    sheet_id = None
+    if parsed.scheme == "https":
+        if parsed.netloc.lower() == "docs.google.com":
+            match = re.fullmatch(r"/spreadsheets/d/([A-Za-z0-9_-]+)(?:/.*)?", parsed.path)
+            sheet_id = match.group(1) if match else None
+        elif parsed.netloc.lower() == "drive.google.com":
+            match = re.fullmatch(r"/file/d/([A-Za-z0-9_-]+)(?:/.*)?", parsed.path)
+            if match:
+                sheet_id = match.group(1)
+            elif parsed.path == "/open":
+                ids = parse_qs(parsed.query).get("id", [])
+                if len(ids) == 1 and re.fullmatch(r"[A-Za-z0-9_-]+", ids[0]):
+                    sheet_id = ids[0]
+    if not sheet_id:
+        raise ValueError(f"Invalid Google Sheets or Drive URL in {GOOGLE_CONFIG}")
+    credentials = Path(key_path.strip())
+    if not credentials.is_absolute():
+        credentials = ROOT / credentials
+    return sheet_id, credentials
+
+
+def google_enabled():
+    try:
+        with SETTINGS.open(encoding="utf-8") as file:
+            settings = json.load(file)
+    except FileNotFoundError:
+        return False
+    if not isinstance(settings, dict) or type(settings.get("google_enabled")) is not bool:
+        raise ValueError(f"Invalid Google setting in {SETTINGS}")
+    return settings["google_enabled"]
+
+
+def set_google_enabled(enabled):
+    if type(enabled) is not bool:
+        raise ValueError("Google setting must be true or false")
+    with SUMMARY_SYNC.lock:
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=SETTINGS.parent,
+                prefix=".chest-settings-", suffix=".tmp", delete=False
+            ) as file:
+                temporary_path = Path(file.name)
+                json.dump({"google_enabled": enabled}, file, indent=2)
+                file.write("\n")
+            os.replace(temporary_path, SETTINGS)
+        finally:
+            if temporary_path is not None and temporary_path.exists():
+                temporary_path.unlink()
+        MEMBERS_CACHE.update(key=None, names=[])
+        SUMMARY_SYNC.failed.discard("Google Sheets")
+        SUMMARY_SYNC.failed.discard("Excel")
 
 
 def connect(path=DATABASE):
@@ -94,6 +162,19 @@ def player_counts(db):
     ).fetchall()
 
 
+def member_names(values):
+    names = []
+    seen = set()
+    for value in values:
+        name = str(value).strip() if value is not None else ""
+        if name and name.casefold() not in seen:
+            seen.add(name.casefold())
+            names.append(name)
+    if names and names[0].casefold() in ("member", "members", "player", "players", "name", "names"):
+        names.pop(0)
+    return names
+
+
 def read_members(path=None):
     """Read the Members sheet; raises OSError if an existing workbook cannot be read."""
     from openpyxl import load_workbook
@@ -111,30 +192,36 @@ def read_members(path=None):
             workbook.close()
     except (zipfile.BadZipFile, KeyError, ValueError) as error:
         raise OSError(f"Could not read the {MEMBERS_SHEET} sheet: {error}") from error
-    names = []
-    seen = set()
-    for value in values:
-        name = str(value).strip() if value is not None else ""
-        if name and name.casefold() not in seen:
-            seen.add(name.casefold())
-            names.append(name)
-    if names and names[0].casefold() in ("member", "members", "player", "players", "name", "names"):
-        names.pop(0)
-    return names
+    return member_names(values)
 
 
 def load_members():
     """Member names for matching; keeps the last good list if the workbook is unreadable."""
+    with SUMMARY_SYNC.lock:
+        return _load_members()
+
+
+def _load_members():
+    if google_enabled():
+        try:
+            sheet_id, _ = load_google_config()
+        except (OSError, ValueError) as error:
+            print(f"Warning: Cannot load Google roster configuration: {error}",
+                  file=sys.stderr, flush=True)
+            return []
+        return MEMBERS_CACHE["names"] if MEMBERS_CACHE["key"] == sheet_id else []
+    cache_key = MEMBERS_CACHE["key"]
+    local_cached = isinstance(cache_key, tuple) and cache_key[0] == str(SUMMARY_XLSX)
     try:
         stat = SUMMARY_XLSX.stat()
     except OSError:
-        return MEMBERS_CACHE["names"] if MEMBERS_CACHE["key"] is not None else []
+        return MEMBERS_CACHE["names"] if local_cached else []
     key = (str(SUMMARY_XLSX), stat.st_mtime_ns, stat.st_size)
     if MEMBERS_CACHE["key"] != key:
         try:
             MEMBERS_CACHE.update(names=read_members(), key=key)
         except OSError:
-            pass
+            return MEMBERS_CACHE["names"] if local_cached else []
     return MEMBERS_CACHE["names"]
 
 
@@ -156,10 +243,7 @@ def match_member(text, members):
     return None
 
 
-def save_daily_workbook(db):
-    from openpyxl import Workbook, load_workbook
-
-    members = read_members()
+def daily_counts(db, members):
     canonical = {member.casefold(): member for member in members}
     daily = defaultdict(Counter)
     for event_id, report_at, player in db.execute(
@@ -174,6 +258,20 @@ def save_daily_workbook(db):
         if timestamp.hour < 12:
             day -= timedelta(days=1)
         daily[day][canonical.get(player.casefold(), player)] += 1
+    return daily
+
+
+def daily_rows(members, counts):
+    combined = {member: 0 for member in members}
+    combined.update(counts)
+    return sorted(combined.items(), key=lambda item: (-item[1], item[0].casefold(), item[0]))
+
+
+def save_daily_workbook(db):
+    from openpyxl import Workbook, load_workbook
+
+    members = read_members()
+    daily = daily_counts(db, members)
 
     if SUMMARY_XLSX.exists():
         try:
@@ -189,9 +287,7 @@ def save_daily_workbook(db):
     for day in sorted(daily):
         sheet = workbook.create_sheet(day.isoformat())
         sheet.append(["Player", "Chests"])
-        counts = {member: 0 for member in members}
-        counts.update(daily[day])
-        for player, count in sorted(counts.items(), key=lambda item: (-item[1], item[0].casefold(), item[0])):
+        for player, count in daily_rows(members, daily[day]):
             sheet.append([player, count])
             sheet.cell(row=sheet.max_row, column=1).data_type = "s"
     if not daily:
@@ -209,6 +305,62 @@ def save_daily_workbook(db):
         workbook.close()
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
+
+
+def save_google_summary(db, config=None):
+    import httplib2
+    import google_auth_httplib2
+    from google.auth.exceptions import GoogleAuthError
+    from google.oauth2 import service_account
+    from googleapiclient.discovery import build
+    from googleapiclient.errors import HttpError
+
+    try:
+        sheet_id, credentials_file = config if config is not None else load_google_config()
+        credentials = service_account.Credentials.from_service_account_file(
+            str(credentials_file), scopes=["https://www.googleapis.com/auth/spreadsheets"]
+        )
+        http = google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http(timeout=10))
+        api = build("sheets", "v4", http=http, cache_discovery=False).spreadsheets()
+        roster = api.values().get(spreadsheetId=sheet_id, range="'Members'!A:A").execute()
+        members = member_names(row[0] if row else None for row in roster.get("values", []))
+        if not members:
+            raise OSError("The Members sheet has no names in column A; reports were not updated")
+        MEMBERS_CACHE.update(key=sheet_id, names=members)
+        daily = daily_counts(db, members)
+        metadata = api.get(spreadsheetId=sheet_id,
+                           fields="sheets(properties(sheetId,title))").execute()
+        sheets = {sheet["properties"]["title"]: sheet["properties"]["sheetId"]
+                  for sheet in metadata["sheets"]}
+        days = {day.isoformat(): counts for day, counts in daily.items()}
+        for title in sheets:
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", title):
+                days.setdefault(title, {})
+        next_id = max(sheets.values(), default=0) + 1
+        requests = []
+        for title, counts in sorted(days.items()):
+            if title not in sheets:
+                sheets[title] = next_id
+                next_id += 1
+                requests.append({"addSheet": {"properties": {"sheetId": sheets[title], "title": title}}})
+            values = [("Player", "Chests")] + daily_rows(members, counts)
+            rows = [
+                {"values": [{"userEnteredValue": {"stringValue": name}},
+                            {"userEnteredValue": ({"numberValue": count} if isinstance(count, int)
+                                                  else {"stringValue": count})}]}
+                for name, count in values
+            ]
+            requests.append({"updateCells": {
+                "range": {"sheetId": sheets[title], "startRowIndex": 0,
+                          "startColumnIndex": 0, "endColumnIndex": 2},
+                "rows": rows, "fields": "userEnteredValue",
+            }})
+        if requests:
+            api.batchUpdate(spreadsheetId=sheet_id, body={"requests": requests}).execute()
+    except HttpError as error:
+        raise OSError(f"Google Sheets error {error.resp.status}: {error.reason}") from error
+    except (GoogleAuthError, httplib2.HttpLib2Error, ValueError) as error:
+        raise OSError(f"Google Sheets connection failed: {error}") from error
 
 
 def save_csv_summary(db):
@@ -232,11 +384,21 @@ def save_csv_summary(db):
 class SummarySync:
     def __init__(self):
         self.failed = set()
+        self.lock = threading.RLock()
 
     def sync(self, db, failed_only=False):
+        with self.lock:
+            self._sync(db, failed_only)
+
+    def _sync(self, db, failed_only):
+        if google_enabled():
+            destination = ("Google Sheets", GOOGLE_CONFIG, save_google_summary)
+        else:
+            destination = ("Excel", SUMMARY_XLSX, save_daily_workbook)
+        self.failed.discard("Excel" if destination[0] == "Google Sheets" else "Google Sheets")
         for kind, path, writer in (
             ("CSV", SUMMARY_CSV, save_csv_summary),
-            ("Excel", SUMMARY_XLSX, save_daily_workbook),
+            destination,
         ):
             if failed_only and kind not in self.failed:
                 continue
@@ -246,8 +408,8 @@ class SummarySync:
                 if kind not in self.failed:
                     print(
                         f"Warning: Could not update {kind} summary {path}: {error}. "
-                        "Records remain in the database. Close the file if it is open "
-                        "in Excel; the watcher will retry, or run report later.",
+                        "Records remain in the database. Check access or close the file; "
+                        "the watcher will retry, or run report later.",
                         file=sys.stderr, flush=True,
                     )
                 self.failed.add(kind)
@@ -336,16 +498,12 @@ class Observer:
         self.button = button
         self.events = events
         self.lock = threading.Lock()
-        self.frame = None
-        self.timer_frame = None
-        self.frame_time = 0.0
+        self.frames = deque(maxlen=20)
         self.last_click = 0.0
 
     def update_frame(self, image, captured_at, timer_image=None):
         with self.lock:
-            self.frame = image
-            self.timer_frame = timer_image
-            self.frame_time = captured_at
+            self.frames.append((captured_at, image, timer_image))
 
     def click(self, x, y, is_left, pressed):
         left, top, right, bottom = self.button
@@ -353,9 +511,11 @@ class Observer:
             return
         now = time.monotonic()
         with self.lock:
-            image = self.frame
-            timer_image = self.timer_frame
-            captured_at = self.frame_time
+            # A grab that began just before the click can already show the game's reaction
+            # (for the last chest, an empty list), so prefer a frame that predates the click.
+            usable = [frame for frame in self.frames if frame[0] <= now - FRAME_LAG_SECONDS]
+            chosen = usable[-1] if usable else (self.frames[0] if self.frames else None)
+            captured_at, image, timer_image = chosen if chosen else (0.0, None, None)
             previous_click = self.last_click
             self.last_click = now
         problem = None
@@ -909,7 +1069,7 @@ def watch(languages="eng", tessdata_dir=None, halt=None, on_review=None):
     try:
         if not ready.wait(10):
             raise RuntimeError("Screen capture did not start within 10 seconds")
-        if observer.frame is None:
+        if not observer.frames:
             kind, message = events.get_nowait()
             raise RuntimeError(f"Screen capture failed: {message}")
         listener = mouse.Listener(

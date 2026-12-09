@@ -1,0 +1,4 @@
+{
+  "google_sheet_url": "https://docs.google.com/spreadsheets/d/YOUR_SPREADSHEET_ID/edit",
+  "google_credentials_file": "service-account.json"
+}

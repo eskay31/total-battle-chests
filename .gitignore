@@ -4,4 +4,7 @@ chests.sqlite3*
 chest-summary.csv
 chest-summary.xlsx
 screen-config.json
+chest-settings.json
+config.json
 tessdata/
+total-battle-stats-k352-0f224db43834.json

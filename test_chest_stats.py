@@ -35,22 +35,35 @@ class Labeled(FakeImage):
 class ChestStatsTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
+        self.settings_directory = tempfile.TemporaryDirectory()
         self.csv_path = Path(self.directory.name) / "summary.csv"
         self.xlsx_path = Path(self.directory.name) / "summary.xlsx"
         self.csv_patch = patch.object(app, "SUMMARY_CSV", self.csv_path)
         self.xlsx_patch = patch.object(app, "SUMMARY_XLSX", self.xlsx_path)
+        self.settings_patch = patch.object(app, "SETTINGS", Path(self.settings_directory.name) / "settings.json")
+        self.google_patch = patch.object(app, "GOOGLE_CONFIG", Path(self.settings_directory.name) / "config.json")
         self.sync_patch = patch.object(app, "SUMMARY_SYNC", app.SummarySync())
         self.csv_patch.start()
         self.xlsx_patch.start()
+        self.settings_patch.start()
+        self.google_patch.start()
         self.sync_patch.start()
+        app.SETTINGS.write_text('{"google_enabled": false}', encoding="utf-8")
+        app.GOOGLE_CONFIG.write_text(json.dumps({
+            "google_sheet_url": "https://docs.google.com/spreadsheets/d/test-sheet/edit",
+            "google_credentials_file": "test-key.json",
+        }), encoding="utf-8")
         self.db = app.connect(":memory:")
 
     def tearDown(self):
         self.db.close()
         self.csv_patch.stop()
         self.xlsx_patch.stop()
+        self.settings_patch.stop()
+        self.google_patch.stop()
         self.sync_patch.stop()
         self.directory.cleanup()
+        self.settings_directory.cleanup()
 
     def summary(self):
         with self.csv_path.open(encoding="utf-8-sig", newline="") as file:
@@ -110,6 +123,18 @@ class ChestStatsTests(unittest.TestCase):
         with patch.object(app.time, "monotonic", return_value=102.0):
             observer.click(15, 15, True, True)
         self.assertIn("too old", events.get_nowait()[3])
+
+    def test_click_uses_a_frame_captured_before_the_gifts_reaction(self):
+        events = queue.Queue()
+        observer = app.Observer([10, 10, 20, 20], events)
+        before, during = FakeImage(), FakeImage()
+        observer.update_frame(before, 100.0, before)
+        observer.update_frame(during, 100.9, during)
+        with patch.object(app.time, "monotonic", return_value=101.0):
+            observer.click(15, 15, True, True)
+        event = events.get_nowait()
+        self.assertIs(event[2], before)
+        self.assertIsNone(event[3])
 
     def test_bad_record_ids_and_blank_names_fail(self):
         with self.assertRaises(ValueError):
@@ -531,6 +556,156 @@ class ChestStatsTests(unittest.TestCase):
             sheet.append([name])
         workbook.save(self.xlsx_path)
         workbook.close()
+
+    def test_google_sync_updates_only_date_tabs_with_roster_and_counts(self):
+        api = unittest.mock.Mock()
+        api.values.return_value.get.return_value.execute.return_value = {
+            "values": [["Members"], ["Alice"], ["Bob"]]
+        }
+        api.get.return_value.execute.return_value = {"sheets": [
+            {"properties": {"title": "Members", "sheetId": 1}},
+            {"properties": {"title": "2026-03-07", "sheetId": 2}},
+            {"properties": {"title": "Other", "sheetId": 3}},
+        ]}
+        self.db.executemany("INSERT INTO openings (clicked_at, player) VALUES (?, ?)", [
+            ("2026-03-07T13:00:00-05:00", "alice"),
+            ("2026-03-08T13:00:00-04:00", "=Visitor"),
+        ])
+        self.db.commit()
+        with patch("google.oauth2.service_account.Credentials.from_service_account_file") as credentials, \
+             patch("google_auth_httplib2.AuthorizedHttp"), \
+             patch("googleapiclient.discovery.build") as build:
+            build.return_value.spreadsheets.return_value = api
+            app.save_google_summary(self.db)
+        self.assertEqual(credentials.call_args.args[0], str(app.ROOT / "test-key.json"))
+        self.assertEqual(api.values.return_value.get.call_args.kwargs["spreadsheetId"], "test-sheet")
+        requests = api.batchUpdate.call_args.kwargs["body"]["requests"]
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[0]["updateCells"]["range"]["sheetId"], 2)
+        rows = requests[0]["updateCells"]["rows"]
+        self.assertEqual(rows[1]["values"][0]["userEnteredValue"], {"stringValue": "Alice"})
+        self.assertEqual(rows[2]["values"][1]["userEnteredValue"], {"numberValue": 0})
+        self.assertEqual(requests[1]["addSheet"]["properties"]["title"], "2026-03-08")
+        self.assertEqual(requests[2]["updateCells"]["rows"][1]["values"][0]["userEnteredValue"],
+                         {"stringValue": "=Visitor"})
+
+    def test_google_sync_does_not_write_if_roster_is_empty(self):
+        api = unittest.mock.Mock()
+        api.values.return_value.get.return_value.execute.return_value = {"values": []}
+        with patch("google.oauth2.service_account.Credentials.from_service_account_file"), \
+             patch("google_auth_httplib2.AuthorizedHttp"), \
+             patch("googleapiclient.discovery.build") as build:
+            build.return_value.spreadsheets.return_value = api
+            with self.assertRaisesRegex(OSError, "no names"):
+                app.save_google_summary(self.db)
+        api.batchUpdate.assert_not_called()
+
+    def test_google_config_accepts_url_and_relative_credentials(self):
+        app.GOOGLE_CONFIG.write_text(json.dumps({
+            "google_sheet_url": "https://docs.google.com/spreadsheets/d/new_id-42/edit?gid=1#gid=1",
+            "google_credentials_file": "new-key.json",
+        }), encoding="utf-8")
+        self.assertEqual(app.load_google_config(), ("new_id-42", app.ROOT / "new-key.json"))
+        for url in ("https://drive.google.com/file/d/new_id-42/view?usp=sharing",
+                    "https://drive.google.com/open?id=new_id-42"):
+            app.GOOGLE_CONFIG.write_text(json.dumps({
+                "google_sheet_url": url, "google_credentials_file": "new-key.json"
+            }), encoding="utf-8")
+            self.assertEqual(app.load_google_config(), ("new_id-42", app.ROOT / "new-key.json"))
+        app.set_google_enabled(True)
+        app.MEMBERS_CACHE.update(key="test-sheet", names=["Old roster"])
+        self.assertEqual(app.load_members(), [])
+
+    def test_invalid_google_config_warns_without_blocking_local_records(self):
+        app.GOOGLE_CONFIG.write_text(json.dumps({
+            "google_sheet_url": "https://example.com/spreadsheets/d/wrong/edit",
+            "google_credentials_file": "key.json",
+        }), encoding="utf-8")
+        self.db.execute("INSERT INTO openings (clicked_at, player) VALUES (?, ?)", (NOW, "Alice"))
+        self.db.commit()
+        app.set_google_enabled(True)
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            app.save_summary(self.db)
+        self.assertIn("Invalid Google Sheets or Drive URL", errors.getvalue())
+        self.assertEqual(app.SUMMARY_SYNC.failed, {"Google Sheets"})
+        self.assertEqual(self.summary(), [["Player", "Chests"], ["Alice", "1"]])
+        app.set_google_enabled(False)
+        app.GOOGLE_CONFIG.unlink()
+        with patch.object(app, "save_google_summary") as google:
+            app.save_summary(self.db)
+            google.assert_not_called()
+        self.assertTrue(self.xlsx_path.exists())
+
+    def test_google_failure_keeps_records_and_retries(self):
+        self.db.execute("INSERT INTO openings (clicked_at, player) VALUES (?, ?)", (NOW, "Alice"))
+        self.db.commit()
+        errors = io.StringIO()
+        app.set_google_enabled(True)
+        with patch.object(app, "save_google_summary", side_effect=[OSError("offline"), None]) as sync, \
+             contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+            app.save_summary(self.db)
+            self.assertEqual(app.SUMMARY_SYNC.failed, {"Google Sheets"})
+            self.assertEqual(self.summary(), [["Player", "Chests"], ["Alice", "1"]])
+            self.assertEqual(self.db.execute("SELECT player FROM openings").fetchone(), ("Alice",))
+            app.SUMMARY_SYNC.sync(self.db, failed_only=True)
+            self.assertFalse(app.SUMMARY_SYNC.failed)
+            self.assertEqual(sync.call_count, 2)
+        self.assertIn("offline", errors.getvalue())
+
+    def test_google_is_disabled_by_default_but_saved_choice_is_preserved(self):
+        app.SETTINGS.unlink()
+        app.GOOGLE_CONFIG.unlink()
+        with patch.object(app, "save_google_summary") as google:
+            self.assertFalse(app.google_enabled())
+            app.save_summary(self.db)
+            google.assert_not_called()
+        self.assertTrue(self.xlsx_path.exists())
+        app.set_google_enabled(True)
+        self.assertTrue(app.google_enabled())
+
+    def test_google_switch_persists_and_uses_only_selected_roster_and_report(self):
+        self.write_members(["Local member"])
+        self.db.execute("INSERT INTO openings (clicked_at, player) VALUES (?, ?)", (NOW, "Local member"))
+        self.db.commit()
+        with patch.object(app, "save_google_summary") as google:
+            app.MEMBERS_CACHE.update(key="test-sheet", names=["Google member"])
+            app.SUMMARY_SYNC.failed.add("Google Sheets")
+            app.set_google_enabled(False)
+            self.assertFalse(app.google_enabled())
+            self.assertEqual(app.load_members(), ["Local member"])
+            app.save_summary(self.db)
+            google.assert_not_called()
+            self.assertNotIn("Google Sheets", app.SUMMARY_SYNC.failed)
+            from openpyxl import load_workbook
+            workbook = load_workbook(self.xlsx_path, read_only=True)
+            try:
+                self.assertEqual(list(workbook["2026-12-06"].values),
+                                 [("Player", "Chests"), ("Local member", 1)])
+            finally:
+                workbook.close()
+            app.set_google_enabled(True)
+            self.assertTrue(app.google_enabled())
+            self.assertEqual(app.load_members(), [])
+            app.save_summary(self.db)
+            google.assert_called_once_with(self.db)
+
+    def test_invalid_google_setting_does_not_enable_sync(self):
+        app.SETTINGS.write_text('{"google_enabled": "false"}', encoding="utf-8")
+        with patch.object(app, "save_google_summary") as google:
+            with self.assertRaisesRegex(ValueError, "Invalid Google setting"):
+                app.save_summary(self.db)
+            google.assert_not_called()
+
+    def test_switch_waits_for_in_progress_sync(self):
+        done = threading.Event()
+        with app.SUMMARY_SYNC.lock:
+            thread = threading.Thread(target=lambda: (app.set_google_enabled(False), done.set()))
+            thread.start()
+            self.assertFalse(done.wait(0.1))
+        thread.join(timeout=2)
+        self.assertTrue(done.is_set())
+        self.assertFalse(app.google_enabled())
 
     def test_workbook_keeps_members_and_lists_zero_score_members_each_day(self):
         from openpyxl import load_workbook

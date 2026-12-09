@@ -9,7 +9,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import scrolledtext, ttk
+from tkinter import messagebox, scrolledtext, ttk
 
 import chest_stats
 
@@ -112,6 +112,15 @@ class App:
         self.stop_button.pack(side="left", padx=2)
         self.configure_button = ttk.Button(top, text="Configure...", command=self.configure)
         self.configure_button.pack(side="left", padx=2)
+        settings = ttk.Frame(self.root, padding=(8, 0))
+        settings.pack(fill="x")
+        self.google_enabled = tk.BooleanVar(value=chest_stats.google_enabled())
+        self.google_switch = ttk.Checkbutton(
+            settings, text="Use Google Drive", variable=self.google_enabled,
+            command=self.change_google_setting,
+        )
+        self.google_switch.pack(side="left")
+        ttk.Label(settings, text="Off: use local chest-summary.xlsx").pack(side="left", padx=8)
         self.status = tk.StringVar(value="Idle. Press F8 to start watching.")
         ttk.Label(self.root, textvariable=self.status, padding=(8, 0)).pack(anchor="w")
         columns = ("id", "time", "player", "timer", "status")
@@ -282,6 +291,35 @@ class App:
     def running(self):
         return self.thread is not None and self.thread.is_alive()
 
+    def change_google_setting(self):
+        enabled = self.google_enabled.get()
+        self.google_enabled.set(not enabled)
+        self.google_switch.config(state="disabled")
+        threading.Thread(target=self.change_google_setting_work, args=(enabled,), daemon=True).start()
+
+    def change_google_setting_work(self, enabled):
+        saved = False
+        error = None
+        try:
+            chest_stats.set_google_enabled(enabled)
+            saved = True
+            db = chest_stats.connect()
+            try:
+                chest_stats.save_summary(db)
+            finally:
+                db.close()
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, ImportError) as problem:
+            error = str(problem)
+        self.ui.put(("google_setting_changed", enabled, saved, error))
+
+    def finish_google_setting(self, enabled, saved, error):
+        self.google_enabled.set(enabled if saved else not enabled)
+        self.google_switch.config(state="normal")
+        if error:
+            messagebox.showerror("Google Drive setting", error, parent=self.root)
+        elif saved:
+            print("Google Drive enabled." if enabled else "Google Drive disabled; using local Excel.")
+
     def set_running(self, running):
         busy = running or self.configuring
         self.auto_button.config(state="normal" if AUTO_ENABLED and not busy else "disabled")
@@ -430,6 +468,8 @@ class App:
                     self.show_capture(message[1])
                 elif kind == "configured":
                     self.end_configure()
+                elif kind == "google_setting_changed":
+                    self.finish_google_setting(*message[1:])
                 elif kind == "close_dialog":
                     if self.dialog is not None:
                         self.dialog.destroy()
@@ -550,6 +590,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, ImportError) as error:
+    except (OSError, RuntimeError, ValueError, ImportError) as error:
         ctypes.windll.user32.MessageBoxW(0, str(error), "Chest stats", 0x10)
         sys.exit(1)
